@@ -1,0 +1,34 @@
+# Actions are pinned to a commit SHA and images to a digest, so they never change by
+# themselves. Dependabot proposes each update as a pull request, which has to pass every
+# check. It moves the SHA and the version comment next to it together.
+#
+# The cooldown skips brand-new releases, because hijacked ones are usually caught within
+# days. Fixes for known vulnerabilities don't wait for it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      actions: { patterns: ["*"] }
+  - package-ecosystem: docker
+    directories: [/web, /security/zap]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+  - package-ecosystem: npm
+    directory: /web
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      npm: { patterns: ["*"], update-types: [minor, patch] }
+  - package-ecosystem: pip
+    directories: [/scripts, /ansible, /security]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      python: { patterns: ["*"], update-types: [minor, patch] }
+  - package-ecosystem: terraform
+    directories: [/infra/bootstrap, /infra/app]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }

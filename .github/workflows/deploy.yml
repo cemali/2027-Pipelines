@@ -1,0 +1,62 @@
+name: Deploy a version
+
+# Releases a version that is already built. Use it to:
+#   - promote a version to prod after it has passed staging
+#   - go back to an older version once a release has finished
+#   - rehearse a failed release in dev or staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, staging, prod]
+        required: true
+      version:
+        description: For example 1.0.0-abc1234
+        type: string
+        required: true
+      simulate_failure:
+        description: Break the home page on purpose (dev and staging only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    name: Find the image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - id: image
+        env:
+          ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/resolve-image.sh "$ENVIRONMENT" "$VERSION" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: find
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/_release.yml
+    with:
+      environment: ${{ inputs.environment }}
+      version: ${{ inputs.version }}
+      image: ${{ needs.find.outputs.image }}
+      simulate_failure: ${{ inputs.simulate_failure }}

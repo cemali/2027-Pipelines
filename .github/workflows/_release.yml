@@ -1,0 +1,119 @@
+name: Release to one environment
+
+# Called by the other workflows. Every environment goes through exactly these steps.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      image:
+        description: Repository and digest of an image that is already built
+        type: string
+        required: true
+      simulate_failure:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/install-tools.sh && echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Plan and check policies
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE: ${{ inputs.image }}
+          VERSION: ${{ inputs.version }}
+          SIMULATE: ${{ inputs.simulate_failure }}
+        run: |
+          ./scripts/plan.sh "$ENVIRONMENT" "$IMAGE" "$VERSION" "$SIMULATE"
+          cat infra/app/tfplan.md >> "$GITHUB_STEP_SUMMARY"
+      # This stack holds no secrets. If you add one, encrypt this artifact.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: infra/app/tfplan
+          retention-days: 30
+
+  release:
+    name: Release
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # An approval rule on the GitHub environment holds the job here, with the plan
+    # above ready to read.
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: release-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: |
+          ./scripts/install-tools.sh
+          echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+          pip install --quiet --require-hashes -r ansible/requirements.txt
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-duration-seconds: 7200
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-${{ inputs.environment }}
+          path: infra/app
+
+      # Terraform refuses the plan if the environment changed after it was made.
+      - name: Apply the saved plan
+        working-directory: infra/app
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=app/$ENVIRONMENT.tfstate" \
+            -backend-config="region=$AWS_REGION"
+          terraform apply -input=false tfplan
+          terraform output -json release > ../../ansible/release.json
+
+      - name: Steer the blue/green release
+        working-directory: ansible
+        run: ansible-playbook deploy.yml -e @release.json
+
+      - name: Let this version into prod
+        if: inputs.environment == 'staging' && !inputs.simulate_failure
+        env:
+          IMAGE: ${{ inputs.image }}
+          VERSION: ${{ inputs.version }}
+        run: ./scripts/mark-verified.sh "$IMAGE" "$VERSION"

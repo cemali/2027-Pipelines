@@ -1,0 +1,243 @@
+name: CI/CD
+
+# Every push, on any branch: check everything, then build the image, scan it and attack it.
+# Pull request: the same, plus a comment with the Terraform plan.
+# Push to main: the same, then store that image once and release it to dev and staging.
+# Prod is a separate, deliberate step: run the "Deploy a version" workflow.
+#
+# Until the AWS_* repository variables are set, the checks run and everything that needs
+# AWS is skipped.
+
+on:
+  pull_request:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  # A new push replaces the previous run, but never interrupts a release on main.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [lint, test, audit, sast, scan, policy]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks reads the whole history
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - run: make setup
+      - name: make ${{ matrix.target }}
+        shell: bash # stops on a failure before the pipe, which the default shell ignores
+        run: make ${{ matrix.target }} 2>&1 | tee "check-${{ matrix.target }}.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: check-${{ matrix.target }}
+          path: check-${{ matrix.target }}.txt
+
+  plan:
+    name: Plan ${{ matrix.environment }}
+    # Forks and Dependabot get no OIDC token, so they can't plan.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]'
+      && vars.AWS_PLAN_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, staging, prod]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/install-tools.sh && echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Plan and check policies
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: ./scripts/plan.sh "${{ matrix.environment }}"
+      # Only the summary leaves this job. The full plan can hold sensitive values.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('infra/app/tfplan.md') != '' }}
+        with:
+          name: plan-summary-${{ matrix.environment }}
+          path: infra/app/tfplan.md
+          retention-days: 7
+
+  comment:
+    name: Comment plan
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plan-summary-*
+          path: summaries
+      - name: Post the summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          {
+            echo "## Terraform plan"
+            for environment in dev staging prod; do
+              cat "summaries/plan-summary-$environment/tfplan.md" 2>/dev/null || echo "### $environment: no plan was produced"
+              echo
+            done
+            [ "$PLAN_RESULT" = success ] || echo "**A plan or policy check failed.**"
+            echo "[Full output]($RUN_URL)"
+          } > comment.md
+          ./scripts/comment-on-pr.sh "$GITHUB_REPOSITORY" "${{ github.event.pull_request.number }}" comment.md
+          # Require this job before merging, and a failed plan or policy blocks the merge.
+          [ "$PLAN_RESULT" = success ]
+
+  build:
+    name: Build once
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.push.outputs.image }}
+    env:
+      ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/install-tools.sh && echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+      - name: Work out the version
+        id: version
+        run: echo "version=$(cat VERSION)-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to AWS through OIDC
+        if: github.ref == 'refs/heads/main' && vars.AWS_BUILD_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+        if: github.ref == 'refs/heads/main' && vars.AWS_BUILD_ROLE_ARN != ''
+
+      - name: Build, unless this version already exists
+        id: build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # A re-run must reuse the first build. Building again could give different bytes.
+          if [ "$GITHUB_REF" = refs/heads/main ] && docker pull --quiet "$ECR_REPOSITORY_URL:$VERSION"; then
+            docker tag "$ECR_REPOSITORY_URL:$VERSION" candidate
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            docker build --provenance=false --tag candidate \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" web
+          fi
+      - name: Scan the image (Trivy)
+        shell: bash
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 candidate 2>&1 | tee check-image.txt
+      - name: Attack the running image (OWASP ZAP)
+        run: ./scripts/dast.sh candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && hashFiles('zap-report/report.html') != '' }}
+        with:
+          name: zap-report
+          path: zap-report
+      - name: List what is inside it (SBOM)
+        run: trivy image --format cyclonedx --output sbom.json candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ steps.version.outputs.version }}
+          path: sbom.json
+
+      # Set AUDIT_BUCKET to keep the results longer than GitHub does. If they can't be
+      # stored, the image isn't pushed: no evidence, no release.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.ref == 'refs/heads/main' && vars.AUDIT_BUCKET != ''
+        with:
+          pattern: check-*
+          path: evidence
+          merge-multiple: true
+      - name: Store the evidence
+        if: github.ref == 'refs/heads/main' && vars.AUDIT_BUCKET != ''
+        env:
+          AUDIT_BUCKET: ${{ vars.AUDIT_BUCKET }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cp -r zap-report check-image.txt sbom.json evidence/
+          aws s3 cp --recursive --only-show-errors evidence \
+            "s3://$AUDIT_BUCKET/evidence/$VERSION/run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/"
+
+      - name: Push
+        id: push
+        if: github.ref == 'refs/heads/main' && vars.AWS_BUILD_ROLE_ARN != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          EXISTS: ${{ steps.build.outputs.exists }}
+        run: |
+          if [ "$EXISTS" != true ]; then
+            docker tag candidate "$ECR_REPOSITORY_URL:$VERSION"
+            docker push --quiet "$ECR_REPOSITORY_URL:$VERSION"
+          fi
+          # From here on, everything uses the digest, which can only ever mean these bytes.
+          ./scripts/resolve-image.sh build "$VERSION" >> "$GITHUB_OUTPUT"
+
+  dev:
+    needs: build
+    if: github.ref == 'refs/heads/main' && vars.AWS_BUILD_ROLE_ARN != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/_release.yml
+    with:
+      environment: dev
+      version: ${{ needs.build.outputs.version }}
+      image: ${{ needs.build.outputs.image }}
+
+  staging:
+    needs: [build, dev]
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/_release.yml
+    with:
+      environment: staging
+      version: ${{ needs.build.outputs.version }}
+      image: ${{ needs.build.outputs.image }}

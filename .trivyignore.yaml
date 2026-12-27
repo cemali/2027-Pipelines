@@ -1,0 +1,14 @@
+# Accepted findings. Each one is limited to a file and says why.
+misconfigurations:
+  - id: AWS-0053
+    paths: [infra/app/load_balancer.tf]
+    statement: The load balancer is the public entry point of a public web page.
+  - id: AWS-0054
+    paths: [infra/app/load_balancer.tf]
+    statement: HTTPS needs a domain you own. Set certificate_arn and domain_name to turn it on. Trivy reads the defaults, so it keeps reporting this.
+  - id: AWS-0104
+    paths: [infra/app/service.tf]
+    statement: Containers need outbound HTTPS to pull images and send logs. AWS publishes no small address range for that.
+  - id: AWS-0132
+    paths: [infra/bootstrap/main.tf]
+    statement: The state bucket is encrypted with the AWS managed key. A customer managed key costs extra and state holds no secrets.

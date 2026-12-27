@@ -1,0 +1,22 @@
+---
+# Needs smoke_headers. Checks that the expected version answers and that the home page works.
+
+- name: The expected version answers
+  ansible.builtin.uri:
+    url: "{{ release_url }}/version"
+    headers: "{{ smoke_headers }}"
+    return_content: true
+    timeout: 5
+  register: version_check
+  until: version_check.json.version | default('') == release_version
+  retries: "{{ smoke_attempts }}"
+  delay: "{{ poll_seconds }}"
+
+- name: The home page works
+  ansible.builtin.uri:
+    url: "{{ release_url }}/"
+    headers: "{{ smoke_headers }}"
+    timeout: 5
+  loop: "{{ range(smoke_attempts | int) | list }}"
+  loop_control:
+    label: "request {{ item + 1 }}"

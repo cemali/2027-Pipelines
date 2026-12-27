@@ -1,0 +1,129 @@
+---
+# Steers a blue/green release that `terraform apply` has just started.
+#
+#   ansible-playbook deploy.yml -e @release.json
+#
+# release.json is the "release" output of infra/app.
+- name: Steer a blue/green release
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    poll_seconds: 10
+    # Time for new containers to start, pass health checks and take test traffic.
+    startup_timeout_minutes: 15
+    smoke_attempts: 5
+    failed_states: [STOPPED, ROLLBACK_SUCCESSFUL, ROLLBACK_FAILED]
+    finished_states: "{{ failed_states + ['SUCCESSFUL'] }}"
+
+  tasks:
+    - name: Check the inputs
+      ansible.builtin.assert:
+        that:
+          - cluster is truthy
+          - service is truthy
+          - task_definition_arn is truthy
+          - release_url is truthy
+          - release_version is truthy
+          - bake_minutes is defined
+        quiet: true
+
+    - name: Find the deployment that Terraform started
+      ansible.builtin.include_tasks: tasks/find_deployment.yml
+
+    - name: Release, or roll back if anything looks wrong
+      block:
+        - name: Wait until the new version is ready for test traffic
+          ansible.builtin.command:
+            argv: "{{ describe_deployment }}"
+          register: watched
+          changed_when: false
+          vars:
+            seen: "{{ (watched.stdout | from_json).serviceDeployments[0] }}"
+          until: >-
+            seen.status in finished_states
+            or seen.lifecycleStage | default('') in ['BAKE_TIME', 'CLEAN_UP']
+            or seen.lifecycleHookDetails | default([])
+               | selectattr('status', 'equalto', 'AWAITING_ACTION') | length > 0
+          retries: "{{ ((startup_timeout_minutes | float) * 60 / (poll_seconds | int)) | int }}"
+          delay: "{{ poll_seconds }}"
+
+        - name: Note where the release stopped
+          ansible.builtin.set_fact:
+            waiting_hooks: >-
+              {{ (watched.stdout | from_json).serviceDeployments[0].lifecycleHookDetails | default([])
+                 | selectattr('status', 'equalto', 'AWAITING_ACTION') | map(attribute='hookId') | list }}
+
+        - name: Test the new version while users are still on the old one
+          when: waiting_hooks | length > 0
+          ansible.builtin.include_tasks: tasks/smoke_test.yml
+          vars:
+            smoke_headers:
+              X-Release-Track: candidate
+
+        - name: Approve the traffic switch
+          ansible.builtin.command:
+            argv:
+              - aws
+              - ecs
+              - continue-service-deployment
+              - --service-deployment-arn
+              - "{{ deployment_arn }}"
+              - --hook-id
+              - "{{ item }}"
+              - --action
+              - CONTINUE
+          loop: "{{ waiting_hooks }}"
+          changed_when: true
+
+        - name: Wait until users are on the new version
+          ansible.builtin.command:
+            argv: "{{ describe_deployment }}"
+          register: watched
+          changed_when: false
+          vars:
+            seen: "{{ (watched.stdout | from_json).serviceDeployments[0] }}"
+          until: >-
+            seen.status in finished_states
+            or seen.lifecycleStage | default('') in ['BAKE_TIME', 'CLEAN_UP']
+          retries: "{{ (10 * 60 / (poll_seconds | int)) | int }}"
+          delay: "{{ poll_seconds }}"
+
+        - name: Test the new version as a user
+          ansible.builtin.include_tasks: tasks/smoke_test.yml
+          vars:
+            smoke_headers: {}
+
+        # The old version is still running. The CloudWatch alarm on server errors
+        # makes ECS switch back by itself at any point in this window.
+        - name: Bake, with the old version on standby
+          ansible.builtin.command:
+            argv: "{{ describe_deployment }}"
+          register: watched
+          changed_when: false
+          until: (watched.stdout | from_json).serviceDeployments[0].status in finished_states
+          retries: "{{ ((bake_minutes | int + 15) * 60 / (poll_seconds | int)) | int }}"
+          delay: "{{ poll_seconds }}"
+
+        - name: Confirm the release finished
+          ansible.builtin.assert:
+            that: final.status == 'SUCCESSFUL'
+            fail_msg: "ECS ended the release as {{ final.status }}: {{ final.statusReason | default('no reason given') }}"
+            success_msg: "{{ release_version }} is live at {{ release_url }}"
+          vars:
+            final: "{{ (watched.stdout | from_json).serviceDeployments[0] }}"
+
+      rescue:
+        - name: Keep the reason for the failure
+          ansible.builtin.set_fact:
+            failure_reason: >-
+              {{ ansible_failed_task.name }}:
+              {{ ansible_failed_result.msg | default('no details', true) }}
+
+        - name: Put users back on the old version
+          ansible.builtin.include_tasks: tasks/roll_back.yml
+
+        - name: Fail the pipeline
+          ansible.builtin.fail:
+            msg: "{{ release_version }} was not released. {{ failure_reason }} Rollback: {{ rollback_result }}."

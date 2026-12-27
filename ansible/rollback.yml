@@ -1,0 +1,55 @@
+---
+# Stops the release that is running now and puts users back on the old version.
+# It works until the bake time ends. After that, deploy the older version again.
+#
+#   ansible-playbook rollback.yml -e cluster=bluegreen-demo-prod -e service=bluegreen-demo-prod
+- name: Roll back the release in progress
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    poll_seconds: 10
+    finished_states: [SUCCESSFUL, STOPPED, ROLLBACK_SUCCESSFUL, ROLLBACK_FAILED]
+
+  tasks:
+    - name: Look for a release in progress
+      ansible.builtin.command:
+        argv:
+          - aws
+          - ecs
+          - list-service-deployments
+          - --cluster
+          - "{{ cluster }}"
+          - --service
+          - "{{ service }}"
+          - --status
+          - PENDING
+          - IN_PROGRESS
+          - --output
+          - json
+      register: listed
+      changed_when: false
+
+    - name: Stop if there is nothing to roll back
+      ansible.builtin.assert:
+        that: (listed.stdout | from_json).serviceDeployments | length > 0
+        fail_msg: >-
+          No release is in progress. To go back to an older version, run the "Deploy a version" workflow with it.
+        quiet: true
+
+    - name: Remember the release
+      ansible.builtin.set_fact:
+        deployment_arn: "{{ newest }}"
+        describe_deployment: [aws, ecs, describe-service-deployments, --service-deployment-arns, "{{ newest }}", --output, json]
+      vars:
+        newest: "{{ ((listed.stdout | from_json).serviceDeployments | sort(attribute='createdAt') | last).serviceDeploymentArn }}"
+
+    - name: Put users back on the old version
+      ansible.builtin.include_tasks: tasks/roll_back.yml
+
+    - name: Confirm the old version is back
+      ansible.builtin.assert:
+        that: rollback_result == 'ROLLBACK_SUCCESSFUL'
+        fail_msg: "The rollback ended as {{ rollback_result }}. Check the service in the ECS console."
+        success_msg: Users are back on the old version.

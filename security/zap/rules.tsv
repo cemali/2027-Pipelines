@@ -1,0 +1,3 @@
+# Every ZAP alert stops the pipeline, except the ones listed here. Columns are separated by tabs.
+10109	IGNORE	(Modern Web Application: says only that the page uses JavaScript)
+10104	IGNORE	(User Agent Fuzzer: reports any page that differs between requests, and ours carries a fresh nonce each time)

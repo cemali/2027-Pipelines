@@ -1,0 +1,58 @@
+name: Drift check
+
+# Every Monday, compare each environment with its code and open an issue if they differ.
+# This only reads. It never applies anything.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: Check ${{ matrix.environment }}
+    if: vars.AWS_PLAN_ROLE_ARN != '' # nothing to compare before AWS is set up
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, staging, prod]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/install-tools.sh && echo "$PWD/.tools/bin" >> "$GITHUB_PATH"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Compare
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: ./scripts/plan.sh "${{ matrix.environment }}"
+      - name: Open or update an issue
+        if: ${{ !cancelled() && hashFiles('infra/app/tfplan.md') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Drift in ${{ matrix.environment }}"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if grep -q 'no changes' infra/app/tfplan.md; then
+            echo "No drift"
+            exit 0
+          fi
+          printf '\n[Full output](%s)\n' "$RUN_URL" >> infra/app/tfplan.md
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body-file infra/app/tfplan.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file infra/app/tfplan.md
+          fi

@@ -1,0 +1,45 @@
+---
+# Sets deployment_arn and describe_deployment.
+
+- name: Let ECS register the change
+  ansible.builtin.pause:
+    seconds: "{{ settle_seconds | default(15) }}"
+
+# A re-run after a rollback can briefly see the old, failed deployment first, so
+# keep looking until the newest one is for this release and hasn't failed.
+- name: Look for a deployment of this task definition
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      newest=$(aws ecs list-service-deployments --cluster "$CLUSTER" --service "$SERVICE" --output json |
+        jq -c '.serviceDeployments | sort_by(.createdAt) | last // {}')
+      revision=$(jq -r '.targetServiceRevisionArn // empty' <<<"$newest")
+      [ -n "$revision" ] || { echo '{}'; exit 0; }
+      task=$(aws ecs describe-service-revisions --service-revision-arns "$revision" \
+        --query 'serviceRevisions[0].taskDefinition' --output text)
+      jq -c --arg task "$task" '. + {taskDefinition: $task}' <<<"$newest"
+    executable: /bin/bash
+  environment:
+    CLUSTER: "{{ cluster }}"
+    SERVICE: "{{ service }}"
+  register: newest
+  changed_when: false
+  vars:
+    found: "{{ newest.stdout | default('{}', true) | from_json }}"
+  until:
+    - found.taskDefinition | default('') == task_definition_arn
+    - found.status not in failed_states
+  retries: 12
+  delay: "{{ poll_seconds }}"
+
+- name: Remember it
+  ansible.builtin.set_fact:
+    deployment_arn: "{{ (newest.stdout | from_json).serviceDeploymentArn }}"
+    describe_deployment:
+      - aws
+      - ecs
+      - describe-service-deployments
+      - --service-deployment-arns
+      - "{{ (newest.stdout | from_json).serviceDeploymentArn }}"
+      - --output
+      - json

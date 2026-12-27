@@ -1,0 +1,34 @@
+---
+# Needs describe_deployment and deployment_arn. Sets rollback_result.
+
+- name: See whether ECS has already ended the release
+  ansible.builtin.command:
+    argv: "{{ describe_deployment }}"
+  register: watched
+  changed_when: false
+
+- name: Tell ECS to go back to the old version
+  when: (watched.stdout | from_json).serviceDeployments[0].status in ['PENDING', 'IN_PROGRESS']
+  ansible.builtin.command:
+    argv:
+      - aws
+      - ecs
+      - stop-service-deployment
+      - --service-deployment-arn
+      - "{{ deployment_arn }}"
+      - --stop-type
+      - ROLLBACK
+  changed_when: true
+
+- name: Wait for the old version to be back
+  ansible.builtin.command:
+    argv: "{{ describe_deployment }}"
+  register: watched
+  changed_when: false
+  until: (watched.stdout | from_json).serviceDeployments[0].status in finished_states
+  retries: "{{ (15 * 60 / (poll_seconds | int)) | int }}"
+  delay: "{{ poll_seconds }}"
+
+- name: Record the outcome
+  ansible.builtin.set_fact:
+    rollback_result: "{{ (watched.stdout | from_json).serviceDeployments[0].status }}"
