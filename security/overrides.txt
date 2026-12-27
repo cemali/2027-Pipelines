@@ -1,2 +1,2 @@
 # Semgrep asks for exactly mcp 1.29.0, which has CVE-2026-115563. Remove this file once Semgrep asks for a fixed version.
-mcp==1.30.0
+mcp==2.4.0
