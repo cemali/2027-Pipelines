@@ -6,7 +6,7 @@ A small Next.js page that shows its version and color, and a pipeline that relea
 
 ## See it run on AWS
 
-On 27 December 2026 the pipeline released version `1.0.0-b329f05` to three environments on a real AWS account.
+The pipeline released version `1.0.0-b329f05` to three environments on a real AWS account.
 
 | Before the release | After the release |
 |---|---|
